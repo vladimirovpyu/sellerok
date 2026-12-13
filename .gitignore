@@ -1,0 +1,10 @@
+# Локальные артефакты сборки и кэши
+/bin/
+.cache/
+.env
+
+# Go
+*.exe
+*.test
+*.out
+vendor/
