@@ -1,0 +1,223 @@
+# =====================================================================
+# Sellerok — production-окружение для VPS (Ubuntu).
+#
+# Отличия от локального docker-compose.yml:
+#   * наружу открыты ТОЛЬКО порты 80/443 (Caddy). postgres, app и frontend
+#     доступны исключительно внутри Docker-сети;
+#   * TLS-сертификат выпускается и продлевается Caddy автоматически (ACME);
+#   * заданы ограничения по памяти, чтобы один сервис не «съел» VPS;
+#   * секреты читаются из .env.prod (см. .env.prod.example).
+#
+# Запуск:
+#   docker compose -f docker-compose.prod.yml --env-file .env.prod up -d --build
+# =====================================================================
+name: sellerok-prod
+
+services:
+  # ---------------------------------------------------------------
+  # PostgreSQL 16. Порт НЕ публикуется: доступ только из Docker-сети.
+  # ---------------------------------------------------------------
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-sellerok}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}
+      POSTGRES_DB: ${POSTGRES_DB:-sellerok}
+      # Проверка контрольных сумм страниц: помогает заметить повреждение данных.
+      POSTGRES_INITDB_ARGS: "--data-checksums"
+    # Порт намеренно НЕ пробрасывается наружу — только внутри сети.
+    expose:
+      - "5432"
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-sellerok} -d ${POSTGRES_DB:-sellerok}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    deploy:
+      resources:
+        limits:
+          memory: ${POSTGRES_MEMORY_LIMIT:-768M}
+        reservations:
+          memory: ${POSTGRES_MEMORY_RESERVATION:-256M}
+    # Ускоряет остановку: PostgreSQL корректно завершает работу по SIGTERM.
+    stop_grace_period: 60s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    networks:
+      - backend
+
+  # ---------------------------------------------------------------
+  # migrate — одноразовая задача: применяет миграции и завершается.
+  # ---------------------------------------------------------------
+  migrate:
+    build:
+      context: .
+      target: migrate
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: >-
+        postgres://${POSTGRES_USER:-sellerok}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-sellerok}?sslmode=disable
+      MIGRATIONS_DIR: /migrations/core
+    command: ["up"]
+    restart: "no"
+    deploy:
+      resources:
+        limits:
+          memory: 256M
+    networks:
+      - backend
+
+  # ---------------------------------------------------------------
+  # app — Go-бэкенд. Наружу не публикуется: трафик приходит через frontend.
+  # ---------------------------------------------------------------
+  app:
+    build:
+      context: .
+      target: app
+      args:
+        VERSION: ${APP_VERSION:-production}
+    depends_on:
+      postgres:
+        condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
+    environment:
+      APP_ENV: production
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      HTTP_ADDR: ":8080"
+      DATABASE_URL: >-
+        postgres://${POSTGRES_USER:-sellerok}:${POSTGRES_PASSWORD:?POSTGRES_PASSWORD is required}@postgres:5432/${POSTGRES_DB:-sellerok}?sslmode=disable
+      DB_MAX_CONNS: ${DB_MAX_CONNS:-10}
+      DB_MIN_CONNS: ${DB_MIN_CONNS:-1}
+      DB_CONNECT_TIMEOUT: ${DB_CONNECT_TIMEOUT:-5s}
+      SHUTDOWN_TIMEOUT: ${SHUTDOWN_TIMEOUT:-20s}
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:?ENCRYPTION_KEY is required (64 hex chars)}
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required (min 32 bytes)}
+      JWT_TOKEN_TTL: ${JWT_TOKEN_TTL:-24h}
+      SYNC_ENABLED: ${SYNC_ENABLED:-true}
+      SYNC_INTERVAL: ${SYNC_INTERVAL:-90s}
+      SYNC_BATCH_LIMIT: ${SYNC_BATCH_LIMIT:-100}
+      SYNC_MAX_PAGES: ${SYNC_MAX_PAGES:-50}
+      SYNC_RETRY_BACKOFF: ${SYNC_RETRY_BACKOFF:-5m}
+      SYNC_ORDERS_LOOKBACK: ${SYNC_ORDERS_LOOKBACK:-24h}
+      DISPATCHER_ENABLED: ${DISPATCHER_ENABLED:-true}
+      DISPATCHER_INTERVAL: ${DISPATCHER_INTERVAL:-2s}
+      DISPATCHER_BATCH_SIZE: ${DISPATCHER_BATCH_SIZE:-50}
+      DISPATCHER_LOCK_TIMEOUT: ${DISPATCHER_LOCK_TIMEOUT:-5m}
+      DISPATCHER_STALE_EXECUTION: ${DISPATCHER_STALE_EXECUTION:-10m}
+      DISPATCHER_RETRY_BACKOFF: ${DISPATCHER_RETRY_BACKOFF:-30s}
+      TG_API_BASE_URL: ${TG_API_BASE_URL:-}
+      PLUGIN_WORKSPACE_ID: ${PLUGIN_WORKSPACE_ID:-}
+    expose:
+      - "8080"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/healthz"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 15s
+    deploy:
+      resources:
+        limits:
+          memory: ${APP_MEMORY_LIMIT:-512M}
+        reservations:
+          memory: ${APP_MEMORY_RESERVATION:-128M}
+    stop_grace_period: 30s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "5"
+    networks:
+      - backend
+
+  # ---------------------------------------------------------------
+  # frontend — nginx: раздаёт статику и проксирует /api/* на app:8080.
+  # Наружу не публикуется: единственная точка входа — Caddy.
+  # ---------------------------------------------------------------
+  frontend:
+    build:
+      context: ./web
+      target: runtime
+    depends_on:
+      app:
+        condition: service_healthy
+    expose:
+      - "80"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    deploy:
+      resources:
+        limits:
+          memory: ${FRONTEND_MEMORY_LIMIT:-128M}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - backend
+
+  # ---------------------------------------------------------------
+  # caddy — единственный сервис, смотрящий в интернет.
+  # Терминирует TLS (сертификат Let's Encrypt выпускается автоматически
+  # для {$DOMAIN}) и проксирует весь трафик на frontend:80.
+  # ---------------------------------------------------------------
+  caddy:
+    image: caddy:2-alpine
+    restart: unless-stopped
+    depends_on:
+      frontend:
+        condition: service_healthy
+    ports:
+      - "80:80"
+      - "443:443"
+      # HTTP/3 (QUIC) поверх UDP. Если UDP закрыт провайдером — не критично.
+      - "443:443/udp"
+    environment:
+      # Домен подставляется в Caddyfile как {$DOMAIN}.
+      DOMAIN: ${DOMAIN:?DOMAIN is required (e.g. sellerok.example.com)}
+      # Email для ACME-аккаунта: на него приходят уведомления об истечении.
+      ACME_EMAIL: ${ACME_EMAIL:-}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # Сертификаты и ключи ACME: переживают пересоздание контейнера.
+      - caddy_data:/data
+      - caddy_config:/config
+    deploy:
+      resources:
+        limits:
+          memory: ${CADDY_MEMORY_LIMIT:-128M}
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    networks:
+      - backend
+
+volumes:
+  # Данные PostgreSQL. Удаляется только вручную: docker volume rm.
+  pgdata:
+  # Сертификаты ACME: без них Caddy перевыпускал бы сертификаты при каждом
+  # пересоздании контейнера и быстро исчерпал лимиты Let's Encrypt.
+  caddy_data:
+  caddy_config:
+
+networks:
+  # Внутренняя сеть: сервисы видят друг друга по именам, наружу не смотрят.
+  backend:
+    driver: bridge

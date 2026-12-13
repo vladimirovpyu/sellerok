@@ -3,8 +3,20 @@
 .cache/
 .env
 
+# Production-секреты: содержат пароль БД, ENCRYPTION_KEY и JWT_SECRET.
+# Шаблон .env.prod.example коммитится, реальный файл — никогда.
+.env.prod
+.env.*.local
+
+# Резервные копии базы
+/backups/
+
 # Go
 *.exe
 *.test
 *.out
 vendor/
+
+# Frontend
+web/node_modules/
+web/dist/

@@ -88,3 +88,52 @@ build-go: ## Собрать Go-бинарник локально
 vet: ## Запустить go vet и проверку форматирования
 	go vet ./...
 	@test -z "$$(gofmt -l cmd internal)" || { echo "ERROR: код не отформатирован:"; gofmt -l cmd internal; exit 1; }
+
+# =====================================================================
+# Production (VPS). Секреты читаются из .env.prod (см. .env.prod.example).
+# =====================================================================
+PROD_COMPOSE  := docker compose -f docker-compose.prod.yml --env-file .env.prod
+PROD_ENV_FILE := .env.prod
+
+.PHONY: prod-check-env
+prod-check-env: ## Проверить наличие .env.prod перед запуском
+	@test -f $(PROD_ENV_FILE) || { \
+		echo "ERROR: $(PROD_ENV_FILE) не найден."; \
+		echo "Создайте его: cp .env.prod.example $(PROD_ENV_FILE) && chmod 600 $(PROD_ENV_FILE)"; \
+		exit 1; }
+
+.PHONY: prod-config
+prod-config: prod-check-env ## Проверить синтаксис prod-конфигурации
+	$(PROD_COMPOSE) config >/dev/null && echo "Конфигурация корректна"
+
+.PHONY: prod-up
+prod-up: prod-check-env ## Собрать и запустить production-стек
+	$(PROD_COMPOSE) up -d --build
+	@echo "Проверьте статус: make prod-ps"
+
+.PHONY: prod-down
+prod-down: prod-check-env ## Остановить production-стек (данные сохраняются)
+	$(PROD_COMPOSE) down
+
+.PHONY: prod-ps
+prod-ps: prod-check-env ## Статус production-сервисов
+	$(PROD_COMPOSE) ps
+
+.PHONY: prod-logs
+prod-logs: prod-check-env ## Логи production-сервисов
+	$(PROD_COMPOSE) logs -f --tail=100
+
+.PHONY: prod-backup
+prod-backup: ## Снять резервную копию базы
+	./scripts/backup.sh
+
+.PHONY: prod-check-ports
+prod-check-ports: prod-check-env ## Убедиться, что наружу смотрят только 80/443
+	@echo "Опубликованные порты (ожидаются только 80/443 у caddy):"
+	@$(PROD_COMPOSE) ps --format '{{.Name}}\t{{.Ports}}'
+
+.PHONY: prod-update
+prod-update: prod-check-env prod-backup ## Обновить код: бэкап, сборка, перезапуск
+	git pull
+	$(PROD_COMPOSE) up -d --build
+	@echo "Обновление завершено. Статус: make prod-ps"
