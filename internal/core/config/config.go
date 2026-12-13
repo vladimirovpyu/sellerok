@@ -56,6 +56,19 @@ type Config struct {
 	SyncOrdersLookback time.Duration
 	// SyncEnabled — включает фоновый воркер синхронизации.
 	SyncEnabled bool
+
+	// DispatcherEnabled — включает диспетчер событий (доставку плагинам).
+	DispatcherEnabled bool
+	// DispatcherInterval — период опроса событий.
+	DispatcherInterval time.Duration
+	// DispatcherBatchSize — размер пачки событий за один проход.
+	DispatcherBatchSize int
+	// DispatcherLockTimeout — время аренды события диспетчером.
+	DispatcherLockTimeout time.Duration
+	// DispatcherStaleExecution — порог «зависшего» выполнения плагина.
+	DispatcherStaleExecution time.Duration
+	// DispatcherRetryBackoff — базовая пауза перед повтором события.
+	DispatcherRetryBackoff time.Duration
 }
 
 // Load собирает конфигурацию из ENV и проверяет обязательные поля.
@@ -103,6 +116,24 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 	if cfg.SyncEnabled, err = envBool("SYNC_ENABLED", true); err != nil {
+		return nil, err
+	}
+	if cfg.DispatcherEnabled, err = envBool("DISPATCHER_ENABLED", true); err != nil {
+		return nil, err
+	}
+	if cfg.DispatcherInterval, err = envDuration("DISPATCHER_INTERVAL", 2*time.Second); err != nil {
+		return nil, err
+	}
+	if cfg.DispatcherLockTimeout, err = envDuration("DISPATCHER_LOCK_TIMEOUT", 5*time.Minute); err != nil {
+		return nil, err
+	}
+	if cfg.DispatcherStaleExecution, err = envDuration("DISPATCHER_STALE_EXECUTION", 10*time.Minute); err != nil {
+		return nil, err
+	}
+	if cfg.DispatcherRetryBackoff, err = envDuration("DISPATCHER_RETRY_BACKOFF", 30*time.Second); err != nil {
+		return nil, err
+	}
+	if cfg.DispatcherBatchSize, err = envInt("DISPATCHER_BATCH_SIZE", 50); err != nil {
 		return nil, err
 	}
 
@@ -165,6 +196,22 @@ func (c *Config) validate() error {
 	}
 	if c.SyncOrdersLookback <= 0 {
 		return fmt.Errorf("config: SYNC_ORDERS_LOOKBACK must be positive, got %s", c.SyncOrdersLookback)
+	}
+
+	if c.DispatcherInterval <= 0 {
+		return fmt.Errorf("config: DISPATCHER_INTERVAL must be positive, got %s", c.DispatcherInterval)
+	}
+	if c.DispatcherBatchSize < 1 {
+		return fmt.Errorf("config: DISPATCHER_BATCH_SIZE must be >= 1, got %d", c.DispatcherBatchSize)
+	}
+	if c.DispatcherLockTimeout <= 0 {
+		return fmt.Errorf("config: DISPATCHER_LOCK_TIMEOUT must be positive, got %s", c.DispatcherLockTimeout)
+	}
+	if c.DispatcherStaleExecution <= 0 {
+		return fmt.Errorf("config: DISPATCHER_STALE_EXECUTION must be positive, got %s", c.DispatcherStaleExecution)
+	}
+	if c.DispatcherRetryBackoff <= 0 {
+		return fmt.Errorf("config: DISPATCHER_RETRY_BACKOFF must be positive, got %s", c.DispatcherRetryBackoff)
 	}
 
 	return nil

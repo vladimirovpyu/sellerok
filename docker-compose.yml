@@ -86,6 +86,16 @@ services:
       SYNC_MAX_PAGES: ${SYNC_MAX_PAGES:-50}
       SYNC_RETRY_BACKOFF: ${SYNC_RETRY_BACKOFF:-5m}
       SYNC_ORDERS_LOOKBACK: ${SYNC_ORDERS_LOOKBACK:-24h}
+      # Диспетчер событий: доставка domain_events активным плагинам.
+      DISPATCHER_ENABLED: ${DISPATCHER_ENABLED:-true}
+      DISPATCHER_INTERVAL: ${DISPATCHER_INTERVAL:-2s}
+      DISPATCHER_BATCH_SIZE: ${DISPATCHER_BATCH_SIZE:-50}
+      DISPATCHER_LOCK_TIMEOUT: ${DISPATCHER_LOCK_TIMEOUT:-5m}
+      DISPATCHER_STALE_EXECUTION: ${DISPATCHER_STALE_EXECUTION:-10m}
+      DISPATCHER_RETRY_BACKOFF: ${DISPATCHER_RETRY_BACKOFF:-30s}
+      # Адрес Telegram Bot API. Пусто = официальный api.telegram.org;
+      # задаётся для self-hosted Bot API и интеграционных тестов.
+      TG_API_BASE_URL: ${TG_API_BASE_URL:-}
       # Пусто = плагины не активируются на старте (см. SPEC.md, раздел 3).
       PLUGIN_WORKSPACE_ID: ${PLUGIN_WORKSPACE_ID:-}
     ports:

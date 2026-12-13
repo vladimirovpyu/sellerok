@@ -2,6 +2,7 @@ package core
 
 import (
 	"context"
+	"encoding/json"
 	"log/slog"
 	"net/http"
 
@@ -107,6 +108,24 @@ type Plugin interface {
 // HTTP-middleware, которое ядро применит к его группе маршрутов.
 type PluginMiddleware interface {
 	Middleware() func(http.Handler) http.Handler
+}
+
+// ConfigValidator — необязательный интерфейс: плагин проверяет собственную
+// конфигурацию до сохранения в БД.
+//
+// Благодаря этому ядро (включая HTTP-слой) не знает схем конкретных плагинов и
+// не импортирует их пакеты (SPEC.md, раздел 3.1): оно лишь спрашивает у
+// зарегистрированного плагина, корректен ли переданный JSON.
+type ConfigValidator interface {
+	// ValidateConfig проверяет сырой JSON конфигурации.
+	// Возвращает ошибку с понятным пользователю текстом.
+	ValidateConfig(raw json.RawMessage) error
+}
+
+// PluginMetadata — необязательный интерфейс: плагин сообщает описание для UI.
+type PluginMetadata interface {
+	// Description возвращает краткое описание возможностей плагина.
+	Description() string
 }
 
 // PluginCloser — необязательный интерфейс: плагин освобождает ресурсы

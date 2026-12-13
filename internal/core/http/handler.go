@@ -22,6 +22,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
+	"github.com/sellerok/sellerok/internal/core"
 	"github.com/sellerok/sellerok/internal/core/accounts"
 	"github.com/sellerok/sellerok/internal/core/marketplace"
 )
@@ -32,16 +33,20 @@ const maxRequestBody = 1 << 20 // 1 MiB
 // Handler держит зависимости HTTP-слоя.
 type Handler struct {
 	accounts *accounts.Service
+	registry *core.Registry
 	logger   *slog.Logger
 }
 
 // NewHandler создаёт HTTP-обработчик ядра.
-func NewHandler(accountsService *accounts.Service, logger *slog.Logger) *Handler {
+//
+// registry может быть nil — тогда ручки управления плагинами не монтируются,
+// что позволяет запускать ядро без системы плагинов (например, в тестах).
+func NewHandler(accountsService *accounts.Service, registry *core.Registry, logger *slog.Logger) *Handler {
 	if logger == nil {
 		logger = slog.Default()
 	}
 
-	return &Handler{accounts: accountsService, logger: logger}
+	return &Handler{accounts: accountsService, registry: registry, logger: logger}
 }
 
 // Routes регистрирует маршруты ядра в переданном роутере.
@@ -49,6 +54,12 @@ func (h *Handler) Routes(router chi.Router) {
 	router.Route("/api/v1", func(r chi.Router) {
 		r.Post("/workspaces", h.createWorkspace)
 		r.Post("/workspaces/{workspaceID}/connections", h.createConnection)
+
+		// Управление плагинами доступно только при подключённом реестре.
+		if h.registry != nil {
+			r.Get("/workspaces/{workspaceID}/plugins", h.listPlugins)
+			r.Post("/workspaces/{workspaceID}/plugins/{code}/enable", h.enablePlugin)
+		}
 	})
 }
 
@@ -194,14 +205,16 @@ func (h *Handler) writeError(w http.ResponseWriter, r *http.Request, err error) 
 // statusForError отображает доменные ошибки в HTTP-статусы и машинные коды.
 func statusForError(err error) (int, string) {
 	switch {
-	case errors.Is(err, accounts.ErrInvalidInput):
+	case errors.Is(err, accounts.ErrInvalidInput), errors.Is(err, core.ErrInvalidPluginConfig):
 		return http.StatusBadRequest, "invalid_input"
 	case errors.Is(err, accounts.ErrSlugTaken):
 		return http.StatusConflict, "slug_taken"
 	case errors.Is(err, accounts.ErrMarketplaceConnected):
 		return http.StatusConflict, "marketplace_already_connected"
-	case errors.Is(err, accounts.ErrNotFound):
+	case errors.Is(err, accounts.ErrNotFound), errors.Is(err, core.ErrWorkspaceNotFound):
 		return http.StatusNotFound, "not_found"
+	case errors.Is(err, core.ErrPluginNotRegistered), errors.Is(err, core.ErrPluginNotAvailable):
+		return http.StatusNotFound, "plugin_not_found"
 	case errors.Is(err, accounts.ErrEncryptionUnavailable):
 		return http.StatusServiceUnavailable, "encryption_unavailable"
 	default:
@@ -257,4 +270,131 @@ var _ = []marketplace.Kind{
 	marketplace.KindOzon,
 	marketplace.KindWildberries,
 	marketplace.KindYandexMarket,
+}
+
+// listPlugins обрабатывает GET /api/v1/workspaces/{id}/plugins.
+//
+// Возвращает каталог доступных плагинов и их состояние для рабочего
+// пространства: включён ли плагин, когда активирован и когда истекает.
+func (h *Handler) listPlugins(w http.ResponseWriter, r *http.Request) {
+	workspaceID := strings.TrimSpace(chi.URLParam(r, "workspaceID"))
+	if _, err := uuid.Parse(workspaceID); err != nil {
+		h.writeError(w, r, fmt.Errorf("%w: workspace id must be a valid UUID", accounts.ErrInvalidInput))
+
+		return
+	}
+
+	statuses, err := h.registry.ListPlugins(r.Context(), workspaceID)
+	if err != nil {
+		h.writeError(w, r, err)
+
+		return
+	}
+
+	// Конфигурация может содержать секреты (bot_token), поэтому маскируем
+	// известные секретные поля перед отдачей наружу.
+	for index := range statuses {
+		statuses[index].Config = maskConfigSecrets(statuses[index].Config)
+	}
+
+	h.writeJSON(w, r, http.StatusOK, map[string]any{
+		"workspace_id": workspaceID,
+		"plugins":      statuses,
+	})
+}
+
+// enablePluginRequest — тело POST /api/v1/workspaces/{id}/plugins/{code}/enable.
+type enablePluginRequest struct {
+	// Config — произвольная JSON-конфигурация плагина. Ядро не знает её схемы:
+	// проверка делегируется самому плагину через core.ConfigValidator.
+	Config json.RawMessage `json:"config"`
+	// ExpiresAt — необязательный момент автоматического отключения (RFC3339).
+	ExpiresAt *time.Time `json:"expires_at"`
+	// ActivatedBy — необязательный идентификатор пользователя.
+	ActivatedBy string `json:"activated_by"`
+}
+
+// enablePlugin обрабатывает POST /api/v1/workspaces/{id}/plugins/{code}/enable.
+func (h *Handler) enablePlugin(w http.ResponseWriter, r *http.Request) {
+	workspaceID := strings.TrimSpace(chi.URLParam(r, "workspaceID"))
+	if _, err := uuid.Parse(workspaceID); err != nil {
+		h.writeError(w, r, fmt.Errorf("%w: workspace id must be a valid UUID", accounts.ErrInvalidInput))
+
+		return
+	}
+
+	code := strings.TrimSpace(chi.URLParam(r, "code"))
+	if code == "" {
+		h.writeError(w, r, fmt.Errorf("%w: plugin code is required", accounts.ErrInvalidInput))
+
+		return
+	}
+
+	// Тело необязательно: включение без конфигурации допустимо, если плагин
+	// умеет работать со значениями по умолчанию.
+	var req enablePluginRequest
+	if r.ContentLength != 0 {
+		if err := decodeJSON(w, r, &req); err != nil {
+			h.writeError(w, r, err)
+
+			return
+		}
+	}
+
+	status, err := h.registry.EnablePlugin(r.Context(), core.EnablePluginParams{
+		WorkspaceID: workspaceID,
+		PluginCode:  code,
+		Config:      req.Config,
+		ExpiresAt:   req.ExpiresAt,
+		ActivatedBy: req.ActivatedBy,
+	})
+	if err != nil {
+		h.writeError(w, r, err)
+
+		return
+	}
+
+	status.Config = maskConfigSecrets(status.Config)
+
+	h.writeJSON(w, r, http.StatusOK, status)
+}
+
+// secretConfigKeys — поля конфигурации, которые не должны покидать сервер.
+var secretConfigKeys = map[string]struct{}{
+	"bot_token":     {},
+	"api_key":       {},
+	"api_secret":    {},
+	"token":         {},
+	"password":      {},
+	"client_secret": {},
+}
+
+// maskConfigSecrets заменяет значения секретных полей на маску.
+//
+// Конфигурация плагина — произвольный JSON, поэтому обходим объект верхнего
+// уровня и маскируем значения по списку известных секретных имён. При ошибке
+// разбора возвращается пустой объект: лучше не показать ничего, чем раскрыть
+// секрет.
+func maskConfigSecrets(raw json.RawMessage) json.RawMessage {
+	if len(raw) == 0 {
+		return raw
+	}
+
+	var parsed map[string]any
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return json.RawMessage(`{}`)
+	}
+
+	for key := range parsed {
+		if _, secret := secretConfigKeys[strings.ToLower(key)]; secret {
+			parsed[key] = "****"
+		}
+	}
+
+	masked, err := json.Marshal(parsed)
+	if err != nil {
+		return json.RawMessage(`{}`)
+	}
+
+	return masked
 }

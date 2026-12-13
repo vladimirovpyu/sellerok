@@ -26,12 +26,14 @@ import (
 	"github.com/sellerok/sellerok/internal/core/accounts"
 	"github.com/sellerok/sellerok/internal/core/config"
 	"github.com/sellerok/sellerok/internal/core/crypto"
+	"github.com/sellerok/sellerok/internal/core/dispatcher"
 	corehttp "github.com/sellerok/sellerok/internal/core/http"
 	"github.com/sellerok/sellerok/internal/core/logging"
 	"github.com/sellerok/sellerok/internal/core/marketplace"
 	"github.com/sellerok/sellerok/internal/core/marketplace/ozon"
 	"github.com/sellerok/sellerok/internal/core/postgres"
 	"github.com/sellerok/sellerok/internal/core/syncer"
+	tgnotifier "github.com/sellerok/sellerok/internal/plugins/tg_notifier"
 )
 
 // version подставляется при сборке через -ldflags "-X main.version=...".
@@ -91,8 +93,25 @@ func run() error {
 	// Реестр плагинов ядра (SPEC.md, раздел 3.3).
 	pluginRegistry := core.NewRegistry(db.Pool, logger)
 
-	// Инициализация плагинов выполняется только если задано рабочее пространство:
-	// активация плагинов имеет смысл в контексте конкретного workspace_id.
+	// Регистрация реализаций плагинов. Это единственное место, где ядро
+	// соприкасается с плагинами: пакет internal/core их не импортирует,
+	// зависимости направлены строго от плагина к ядру (SPEC.md, раздел 3.1).
+	if err := pluginRegistry.Register(tgnotifier.New()); err != nil {
+		return fmt.Errorf("register tg_notifier plugin: %w", err)
+	}
+
+	// Каталог plugins в БД пополняется зарегистрированными реализациями:
+	// без этого включение плагина через API было бы невозможно, так как
+	// workspace_plugins ссылается на plugins.id.
+	if err := pluginRegistry.EnsureCatalog(ctx); err != nil {
+		return fmt.Errorf("synchronize plugin catalog: %w", err)
+	}
+
+	// Инициализация плагинов для конкретного рабочего пространства.
+	//
+	// Диспетчер событий вызывает обработчики по мере поступления событий и сам
+	// передаёт зависимости, поэтому предварительная инициализация нужна только
+	// для того, чтобы проверить конфигурацию конкретного клиента на старте.
 	if cfg.PluginWorkspaceID != "" {
 		initialized, err := pluginRegistry.InitActive(ctx, cfg.PluginWorkspaceID)
 		if err != nil {
@@ -105,7 +124,7 @@ func run() error {
 		)
 	}
 
-	apiHandler := corehttp.NewHandler(accountsService, logger)
+	apiHandler := corehttp.NewHandler(accountsService, pluginRegistry, logger)
 	router := buildRouter(cfg, db, pluginRegistry, apiHandler, logger)
 
 	server := &http.Server{
@@ -148,6 +167,27 @@ func run() error {
 		})
 	} else {
 		logger.Warn("background synchronization is disabled by configuration")
+	}
+
+	// Диспетчер событий доставляет domain_events активным плагинам.
+	if cfg.DispatcherEnabled {
+		eventDispatcher := dispatcher.New(db.Pool, pluginRegistry, dispatcher.Config{
+			Interval:       cfg.DispatcherInterval,
+			BatchSize:      cfg.DispatcherBatchSize,
+			LockTimeout:    cfg.DispatcherLockTimeout,
+			StaleExecution: cfg.DispatcherStaleExecution,
+			RetryBackoff:   cfg.DispatcherRetryBackoff,
+		}, logger)
+
+		group.Go(func() error {
+			if err := eventDispatcher.Run(groupCtx); err != nil {
+				return fmt.Errorf("dispatcher: %w", err)
+			}
+
+			return nil
+		})
+	} else {
+		logger.Warn("event dispatcher is disabled by configuration")
 	}
 
 	// Остановка сервера по сигналу или сбою воркера. Контекст очистки не зависит
