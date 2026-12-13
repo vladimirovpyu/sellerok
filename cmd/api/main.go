@@ -1,8 +1,9 @@
 // Command api — точка входа бэкенда Sellerok.
 //
 // Порядок работы: чтение конфигурации из ENV, настройка логирования, подключение
-// к PostgreSQL, сборка HTTP-роутера, инициализация менеджера плагинов и запуск
-// сервера с корректным graceful shutdown (см. SPEC.md, разделы 2 и 3).
+// к PostgreSQL, инициализация сервисов ядра (шифрование, кабинеты, клиенты
+// маркетплейсов), сборка HTTP-роутера, запуск фонового воркера синхронизации
+// и корректный graceful shutdown (см. SPEC.md, разделы 2 и 3).
 package main
 
 import (
@@ -19,11 +20,18 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
+	"golang.org/x/sync/errgroup"
 
 	"github.com/sellerok/sellerok/internal/core"
+	"github.com/sellerok/sellerok/internal/core/accounts"
 	"github.com/sellerok/sellerok/internal/core/config"
+	"github.com/sellerok/sellerok/internal/core/crypto"
+	corehttp "github.com/sellerok/sellerok/internal/core/http"
 	"github.com/sellerok/sellerok/internal/core/logging"
+	"github.com/sellerok/sellerok/internal/core/marketplace"
+	"github.com/sellerok/sellerok/internal/core/marketplace/ozon"
 	"github.com/sellerok/sellerok/internal/core/postgres"
+	"github.com/sellerok/sellerok/internal/core/syncer"
 )
 
 // version подставляется при сборке через -ldflags "-X main.version=...".
@@ -62,12 +70,31 @@ func run() error {
 	}
 	defer db.Close()
 
-	registry := core.NewRegistry(db.Pool, logger)
+	// Мастер-ключ шифрования: без него нельзя ни сохранить подключение,
+	// ни расшифровать уже сохранённые секреты.
+	cipher, err := crypto.NewFromEnv()
+	if err != nil {
+		return fmt.Errorf("initialize encryption: %w", err)
+	}
+
+	accountsService := accounts.NewService(db.Pool, cipher, logger)
+
+	marketplaceRegistry, err := buildMarketplaceRegistry()
+	if err != nil {
+		return err
+	}
+
+	logger.Info("marketplace clients registered",
+		slog.Any("kinds", marketplaceRegistry.Kinds()),
+	)
+
+	// Реестр плагинов ядра (SPEC.md, раздел 3.3).
+	pluginRegistry := core.NewRegistry(db.Pool, logger)
 
 	// Инициализация плагинов выполняется только если задано рабочее пространство:
 	// активация плагинов имеет смысл в контексте конкретного workspace_id.
 	if cfg.PluginWorkspaceID != "" {
-		initialized, err := registry.InitActive(ctx, cfg.PluginWorkspaceID)
+		initialized, err := pluginRegistry.InitActive(ctx, cfg.PluginWorkspaceID)
 		if err != nil {
 			return fmt.Errorf("initialize active plugins: %w", err)
 		}
@@ -78,7 +105,8 @@ func run() error {
 		)
 	}
 
-	router := buildRouter(cfg, db, registry, logger)
+	apiHandler := corehttp.NewHandler(accountsService, logger)
+	router := buildRouter(cfg, db, pluginRegistry, apiHandler, logger)
 
 	server := &http.Server{
 		Addr:              cfg.HTTPAddr,
@@ -89,32 +117,68 @@ func run() error {
 		IdleTimeout:       120 * time.Second,
 	}
 
-	// Ошибки сервера передаются в канал, чтобы не блокировать ожидание сигнала.
-	serverErr := make(chan error, 1)
-	go func() {
+	syncWorker := syncer.NewWorker(db.Pool, marketplaceRegistry, accountsService, syncer.Config{
+		Interval:       cfg.SyncInterval,
+		BatchLimit:     cfg.SyncBatchLimit,
+		MaxPages:       cfg.SyncMaxPages,
+		RetryBackoff:   cfg.SyncRetryBackoff,
+		OrdersLookback: cfg.SyncOrdersLookback,
+	}, logger)
+
+	// errgroup связывает жизненный цикл сервера и воркера: сбой или завершение
+	// любого компонента отменяет общий контекст и останавливает остальные.
+	group, groupCtx := errgroup.WithContext(ctx)
+
+	group.Go(func() error {
 		logger.Info("http server listening", slog.String("addr", cfg.HTTPAddr))
 		if err := server.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			serverErr <- fmt.Errorf("http server: %w", err)
+			return fmt.Errorf("http server: %w", err)
+		}
+
+		return nil
+	})
+
+	if cfg.SyncEnabled {
+		group.Go(func() error {
+			if err := syncWorker.Run(groupCtx); err != nil {
+				return fmt.Errorf("syncer: %w", err)
+			}
+
+			return nil
+		})
+	} else {
+		logger.Warn("background synchronization is disabled by configuration")
+	}
+
+	// Остановка сервера по сигналу или сбою воркера. Контекст очистки не зависит
+	// от уже отменённого groupCtx, иначе graceful shutdown оборвался бы сразу.
+	shutdownDone := make(chan struct{})
+	go func() {
+		defer close(shutdownDone)
+
+		<-groupCtx.Done()
+
+		shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+		defer cancel()
+
+		logger.Info("shutting down, draining connections")
+		if err := server.Shutdown(shutdownCtx); err != nil {
+			logger.Error("graceful shutdown failed", slog.String("error", err.Error()))
 		}
 	}()
 
-	select {
-	case err := <-serverErr:
-		return err
-	case <-ctx.Done():
-		logger.Info("shutdown signal received, draining connections")
-	}
+	if err := group.Wait(); err != nil {
+		// Дожидаемся завершения остановки сервера, чтобы не потерять логи.
+		<-shutdownDone
 
-	// Контекст для очистки не должен зависеть от уже отменённого ctx,
-	// иначе graceful shutdown оборвётся немедленно.
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
+		return err
+	}
+	<-shutdownDone
+
+	closeCtx, cancel := context.WithTimeout(context.Background(), cfg.ShutdownTimeout)
 	defer cancel()
 
-	if err := server.Shutdown(shutdownCtx); err != nil {
-		return fmt.Errorf("graceful shutdown: %w", err)
-	}
-
-	if err := registry.Close(shutdownCtx); err != nil {
+	if err := pluginRegistry.Close(closeCtx); err != nil {
 		return fmt.Errorf("close plugins: %w", err)
 	}
 
@@ -123,11 +187,32 @@ func run() error {
 	return nil
 }
 
+// buildMarketplaceRegistry создаёт реестр клиентов маркетплейсов.
+//
+// Реализации регистрируются здесь, в точке входа: пакет marketplace не должен
+// импортировать пакеты конкретных площадок, иначе ядро начнёт зависеть от них
+// (SPEC.md, раздел 3.1).
+func buildMarketplaceRegistry() (*marketplace.Registry, error) {
+	registry := marketplace.NewRegistry()
+
+	if err := registry.Register(
+		marketplace.KindOzon,
+		func(creds marketplace.Credentials) (marketplace.Client, error) {
+			return ozon.New(creds)
+		},
+	); err != nil {
+		return nil, fmt.Errorf("register ozon marketplace client: %w", err)
+	}
+
+	return registry, nil
+}
+
 // buildRouter собирает HTTP-маршрутизатор приложения.
 func buildRouter(
 	cfg *config.Config,
 	db *postgres.Pool,
-	registry *core.Registry,
+	pluginRegistry *core.Registry,
+	apiHandler *corehttp.Handler,
 	logger *slog.Logger,
 ) http.Handler {
 	router := chi.NewRouter()
@@ -141,6 +226,9 @@ func buildRouter(
 	// важно, что приложение действительно готово обслуживать запросы.
 	router.Get("/healthz", healthzHandler(db))
 
+	// Базовые ручки ядра: рабочие пространства и подключения к маркетплейсам.
+	apiHandler.Routes(router)
+
 	// Плагины монтируются под /api/v1/p/<code> только при заданном workspace.
 	if cfg.PluginWorkspaceID != "" {
 		router.Route("/api/v1/p", func(pluginRouter chi.Router) {
@@ -149,7 +237,7 @@ func buildRouter(
 			mountCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 			defer cancel()
 
-			if _, err := registry.MountRoutes(mountCtx, pluginRouter, cfg.PluginWorkspaceID); err != nil {
+			if _, err := pluginRegistry.MountRoutes(mountCtx, pluginRouter, cfg.PluginWorkspaceID); err != nil {
 				// Ошибка монтирования не должна молча оставить приложение
 				// без маршрутов плагинов — сообщаем максимально громко.
 				logger.Error("failed to mount plugin routes",

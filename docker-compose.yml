@@ -76,6 +76,16 @@ services:
       DB_MIN_CONNS: ${DB_MIN_CONNS:-1}
       DB_CONNECT_TIMEOUT: ${DB_CONNECT_TIMEOUT:-5s}
       SHUTDOWN_TIMEOUT: ${SHUTDOWN_TIMEOUT:-15s}
+      # Мастер-ключ шифрования секретов маркетплейсов (64 hex-символа).
+      # Для локального запуска задаётся в .env; в продакшене — через секреты.
+      ENCRYPTION_KEY: ${ENCRYPTION_KEY:?ENCRYPTION_KEY is required (64 hex chars)}
+      # Фоновая синхронизация с маркетплейсами.
+      SYNC_ENABLED: ${SYNC_ENABLED:-true}
+      SYNC_INTERVAL: ${SYNC_INTERVAL:-90s}
+      SYNC_BATCH_LIMIT: ${SYNC_BATCH_LIMIT:-100}
+      SYNC_MAX_PAGES: ${SYNC_MAX_PAGES:-50}
+      SYNC_RETRY_BACKOFF: ${SYNC_RETRY_BACKOFF:-5m}
+      SYNC_ORDERS_LOOKBACK: ${SYNC_ORDERS_LOOKBACK:-24h}
       # Пусто = плагины не активируются на старте (см. SPEC.md, раздел 3).
       PLUGIN_WORKSPACE_ID: ${PLUGIN_WORKSPACE_ID:-}
     ports:
