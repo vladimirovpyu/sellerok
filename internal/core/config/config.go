@@ -69,6 +69,11 @@ type Config struct {
 	DispatcherStaleExecution time.Duration
 	// DispatcherRetryBackoff — базовая пауза перед повтором события.
 	DispatcherRetryBackoff time.Duration
+
+	// JWTSecret — секрет подписи JWT-токенов (минимум 32 байта).
+	JWTSecret string
+	// JWTTokenTTL — срок жизни токена.
+	JWTTokenTTL time.Duration
 }
 
 // Load собирает конфигурацию из ENV и проверяет обязательные поля.
@@ -81,6 +86,7 @@ func Load() (*Config, error) {
 		DatabaseURL:       strings.TrimSpace(os.Getenv("DATABASE_URL")),
 		PluginWorkspaceID: envString("PLUGIN_WORKSPACE_ID", ""),
 		EncryptionKey:     strings.TrimSpace(os.Getenv("ENCRYPTION_KEY")),
+		JWTSecret:         strings.TrimSpace(os.Getenv("JWT_SECRET")),
 	}
 
 	if cfg.DatabaseURL == "" {
@@ -134,6 +140,9 @@ func Load() (*Config, error) {
 		return nil, err
 	}
 	if cfg.DispatcherBatchSize, err = envInt("DISPATCHER_BATCH_SIZE", 50); err != nil {
+		return nil, err
+	}
+	if cfg.JWTTokenTTL, err = envDuration("JWT_TOKEN_TTL", 24*time.Hour); err != nil {
 		return nil, err
 	}
 
@@ -212,6 +221,18 @@ func (c *Config) validate() error {
 	}
 	if c.DispatcherRetryBackoff <= 0 {
 		return fmt.Errorf("config: DISPATCHER_RETRY_BACKOFF must be positive, got %s", c.DispatcherRetryBackoff)
+	}
+
+	// Секрет подписи токенов обязателен: со слабым секретом любой сможет
+	// подделать JWT и получить доступ к чужому кабинету.
+	if c.JWTSecret == "" {
+		return fmt.Errorf("config: JWT_SECRET is required but not set")
+	}
+	if len(c.JWTSecret) < 32 {
+		return fmt.Errorf("config: JWT_SECRET must be at least 32 bytes, got %d", len(c.JWTSecret))
+	}
+	if c.JWTTokenTTL <= 0 {
+		return fmt.Errorf("config: JWT_TOKEN_TTL must be positive, got %s", c.JWTTokenTTL)
 	}
 
 	return nil

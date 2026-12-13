@@ -472,3 +472,12 @@ func isUniqueViolation(err error, constraintName string) bool {
 
 	return pgErr.ConstraintName == constraintName
 }
+
+// DB возвращает пул соединений, которым пользуется сервис.
+//
+// Нужен HTTP-слою для read-only выборок (список подключений со статусами
+// синхронизации): отдельный запрос на чтение не требует сервисного метода и
+// не нарушает инкапсуляцию записи.
+func (s *Service) DB() *pgxpool.Pool {
+	return s.db
+}

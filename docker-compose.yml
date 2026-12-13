@@ -79,6 +79,9 @@ services:
       # Мастер-ключ шифрования секретов маркетплейсов (64 hex-символа).
       # Для локального запуска задаётся в .env; в продакшене — через секреты.
       ENCRYPTION_KEY: ${ENCRYPTION_KEY:?ENCRYPTION_KEY is required (64 hex chars)}
+      # Секрет подписи JWT (минимум 32 байта). Сгенерировать: openssl rand -base64 48
+      JWT_SECRET: ${JWT_SECRET:?JWT_SECRET is required (min 32 bytes)}
+      JWT_TOKEN_TTL: ${JWT_TOKEN_TTL:-24h}
       # Фоновая синхронизация с маркетплейсами.
       SYNC_ENABLED: ${SYNC_ENABLED:-true}
       SYNC_INTERVAL: ${SYNC_INTERVAL:-90s}
@@ -102,6 +105,28 @@ services:
       - "${APP_HOST_PORT:-8080}:8080"
     healthcheck:
       test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1:8080/healthz"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 5s
+    restart: unless-stopped
+
+  # ---------------------------------------------------------------
+  # frontend — собранная статика React, раздаётся nginx.
+  # nginx проксирует /api на сервис app, поэтому браузер обращается
+  # к одному источнику и CORS не требуется.
+  # ---------------------------------------------------------------
+  frontend:
+    build:
+      context: ./web
+      target: runtime
+    depends_on:
+      app:
+        condition: service_healthy
+    ports:
+      - "${FRONTEND_HOST_PORT:-3000}:80"
+    healthcheck:
+      test: ["CMD", "wget", "-q", "--spider", "http://127.0.0.1/"]
       interval: 10s
       timeout: 5s
       retries: 5

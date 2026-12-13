@@ -24,6 +24,7 @@ import (
 
 	"github.com/sellerok/sellerok/internal/core"
 	"github.com/sellerok/sellerok/internal/core/accounts"
+	"github.com/sellerok/sellerok/internal/core/auth"
 	"github.com/sellerok/sellerok/internal/core/config"
 	"github.com/sellerok/sellerok/internal/core/crypto"
 	"github.com/sellerok/sellerok/internal/core/dispatcher"
@@ -81,6 +82,16 @@ func run() error {
 
 	accountsService := accounts.NewService(db.Pool, cipher, logger)
 
+	// Сервис авторизации: bcrypt + JWT. workspace_id попадает в подписанный
+	// токен, поэтому клиент не может подменить его в URL.
+	authService, err := auth.NewService(db.Pool, auth.Config{
+		JWTSecret: cfg.JWTSecret,
+		TokenTTL:  cfg.JWTTokenTTL,
+	}, logger)
+	if err != nil {
+		return fmt.Errorf("initialize auth service: %w", err)
+	}
+
 	marketplaceRegistry, err := buildMarketplaceRegistry()
 	if err != nil {
 		return err
@@ -124,7 +135,7 @@ func run() error {
 		)
 	}
 
-	apiHandler := corehttp.NewHandler(accountsService, pluginRegistry, logger)
+	apiHandler := corehttp.NewHandler(accountsService, pluginRegistry, authService, logger)
 	router := buildRouter(cfg, db, pluginRegistry, apiHandler, logger)
 
 	server := &http.Server{

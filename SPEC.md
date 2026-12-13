@@ -12,7 +12,7 @@ SaaS-сервис для селлеров маркетплейсов (Ozon, Wild
 * **Драйвер БД:** `jackc/pgx/v5` (без тяжелых ORM вроде GORM; используем чистый SQL или `sqlc` / `pgxpool`)
 * **Миграции:** чистый SQL (`goose` или `golang-migrate`)
 * **Логирование:** стандартный `log/slog` (структурированное JSON-логирование)
-* **Frontend (на будущие этапы):** Vue 3 (Composition API) + TypeScript
+* **Frontend (на будущие этапы):** React + TypeScript + Vite + Tailwind CSS
 * **Инфраструктура:** Docker, Docker Compose
 
 ## 3. Архитектурные правила и границы (Clean Architecture)

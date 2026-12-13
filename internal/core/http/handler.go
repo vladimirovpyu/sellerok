@@ -24,6 +24,7 @@ import (
 
 	"github.com/sellerok/sellerok/internal/core"
 	"github.com/sellerok/sellerok/internal/core/accounts"
+	"github.com/sellerok/sellerok/internal/core/auth"
 	"github.com/sellerok/sellerok/internal/core/marketplace"
 )
 
@@ -34,32 +35,71 @@ const maxRequestBody = 1 << 20 // 1 MiB
 type Handler struct {
 	accounts *accounts.Service
 	registry *core.Registry
+	auth     *auth.Service
 	logger   *slog.Logger
 }
 
 // NewHandler создаёт HTTP-обработчик ядра.
 //
-// registry может быть nil — тогда ручки управления плагинами не монтируются,
-// что позволяет запускать ядро без системы плагинов (например, в тестах).
-func NewHandler(accountsService *accounts.Service, registry *core.Registry, logger *slog.Logger) *Handler {
+// registry и authService могут быть nil: в этом случае не монтируются
+// соответствующие группы ручек (управление плагинами и защищённые маршруты),
+// что позволяет запускать ядро в урезанной конфигурации и в тестах.
+func NewHandler(
+	accountsService *accounts.Service,
+	registry *core.Registry,
+	authService *auth.Service,
+	logger *slog.Logger,
+) *Handler {
 	if logger == nil {
 		logger = slog.Default()
 	}
 
-	return &Handler{accounts: accountsService, registry: registry, logger: logger}
+	return &Handler{
+		accounts: accountsService,
+		registry: registry,
+		auth:     authService,
+		logger:   logger,
+	}
 }
 
 // Routes регистрирует маршруты ядра в переданном роутере.
+//
+// Публичными остаются только healthz и ручки авторизации. Все операции с
+// кабинетами защищены JWT, а workspace_id берётся из подписанного токена:
+// клиент не может подменить чужой идентификатор в URL (SPEC.md, раздел 3).
 func (h *Handler) Routes(router chi.Router) {
 	router.Route("/api/v1", func(r chi.Router) {
-		r.Post("/workspaces", h.createWorkspace)
-		r.Post("/workspaces/{workspaceID}/connections", h.createConnection)
-
-		// Управление плагинами доступно только при подключённом реестре.
-		if h.registry != nil {
-			r.Get("/workspaces/{workspaceID}/plugins", h.listPlugins)
-			r.Post("/workspaces/{workspaceID}/plugins/{code}/enable", h.enablePlugin)
+		// Публичные ручки авторизации.
+		if h.auth != nil {
+			h.registerAuthRoutes(r)
 		}
+
+		// Защищённые маршруты.
+		r.Group(func(protected chi.Router) {
+			if h.auth != nil {
+				protected.Use(h.requireAuth)
+			}
+
+			// Ручки, работающие с «текущим» кабинетом: workspace_id из токена.
+			protected.Post("/workspaces", h.createWorkspace)
+			protected.Get("/connections", h.listConnections)
+			protected.Post("/connections", h.createConnectionForCurrentWorkspace)
+			protected.Get("/plugins", h.listCurrentWorkspacePlugins)
+			protected.Post("/plugins/{code}/enable", h.enableCurrentWorkspacePlugin)
+			protected.Post("/plugins/{code}/disable", h.disableCurrentWorkspacePlugin)
+
+			// Ручки с явным workspace_id в пути: сверяется с токеном.
+			protected.Group(func(scoped chi.Router) {
+				scoped.Use(h.requireWorkspace)
+
+				scoped.Post("/workspaces/{workspaceID}/connections", h.createConnection)
+
+				if h.registry != nil {
+					scoped.Get("/workspaces/{workspaceID}/plugins", h.listPlugins)
+					scoped.Post("/workspaces/{workspaceID}/plugins/{code}/enable", h.enablePlugin)
+				}
+			})
+		})
 	})
 }
 
@@ -82,6 +122,13 @@ type createWorkspaceResponse struct {
 }
 
 // createWorkspace обрабатывает POST /api/v1/workspaces.
+//
+// Владелец берётся ИСКЛЮЧИТЕЛЬНО из токена: принимать owner_id из тела запроса
+// нельзя, иначе пользователь создал бы кабинет, принадлежащий другому.
+//
+// Токен закрепляет workspace_id, выданный при регистрации, поэтому новый
+// кабинет становится доступен после повторного входа. Это осознанное
+// ограничение MVP: смена активного кабинета требует перевыпуска токена.
 func (h *Handler) createWorkspace(w http.ResponseWriter, r *http.Request) {
 	var req createWorkspaceRequest
 	if err := decodeJSON(w, r, &req); err != nil {
@@ -90,9 +137,17 @@ func (h *Handler) createWorkspace(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	claims, ok := claimsFromContext(r.Context())
+	if !ok {
+		h.writeAuthError(w, r, auth.ErrInvalidToken)
+
+		return
+	}
+
 	workspace, err := h.accounts.CreateWorkspace(r.Context(), accounts.CreateWorkspaceParams{
-		Name:    req.Name,
-		OwnerID: req.OwnerID,
+		Name: req.Name,
+		// Владелец — только текущий пользователь из подписанного токена.
+		OwnerID: claims.UserID,
 	})
 	if err != nil {
 		h.writeError(w, r, err)
@@ -205,16 +260,28 @@ func (h *Handler) writeError(w http.ResponseWriter, r *http.Request, err error) 
 // statusForError отображает доменные ошибки в HTTP-статусы и машинные коды.
 func statusForError(err error) (int, string) {
 	switch {
+	// Ошибки авторизации.
+	case errors.Is(err, auth.ErrInvalidToken), errors.Is(err, auth.ErrInvalidCredentials):
+		return http.StatusUnauthorized, "unauthorized"
+	case errors.Is(err, auth.ErrEmailTaken):
+		return http.StatusConflict, "email_taken"
+	case errors.Is(err, auth.ErrUserDisabled):
+		return http.StatusForbidden, "user_disabled"
+	case errors.Is(err, auth.ErrInvalidInput):
+		return http.StatusBadRequest, "invalid_input"
+
+	// Ошибки кабинетов и плагинов.
 	case errors.Is(err, accounts.ErrInvalidInput), errors.Is(err, core.ErrInvalidPluginConfig):
 		return http.StatusBadRequest, "invalid_input"
 	case errors.Is(err, accounts.ErrSlugTaken):
 		return http.StatusConflict, "slug_taken"
 	case errors.Is(err, accounts.ErrMarketplaceConnected):
 		return http.StatusConflict, "marketplace_already_connected"
-	case errors.Is(err, accounts.ErrNotFound), errors.Is(err, core.ErrWorkspaceNotFound):
+	case errors.Is(err, accounts.ErrNotFound),
+		errors.Is(err, core.ErrWorkspaceNotFound),
+		errors.Is(err, core.ErrPluginNotRegistered),
+		errors.Is(err, core.ErrPluginNotAvailable):
 		return http.StatusNotFound, "not_found"
-	case errors.Is(err, core.ErrPluginNotRegistered), errors.Is(err, core.ErrPluginNotAvailable):
-		return http.StatusNotFound, "plugin_not_found"
 	case errors.Is(err, accounts.ErrEncryptionUnavailable):
 		return http.StatusServiceUnavailable, "encryption_unavailable"
 	default:

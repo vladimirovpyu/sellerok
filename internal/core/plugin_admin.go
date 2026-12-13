@@ -35,6 +35,8 @@ type PluginStatus struct {
 	Description string `json:"description"`
 	// Registered — реализация присутствует в текущем бинарнике.
 	Registered bool `json:"registered"`
+	// IsPublic — плагин виден всем кабинетам в каталоге.
+	IsPublic bool `json:"is_public"`
 	// Enabled — плагин включён для рабочего пространства.
 	Enabled bool `json:"enabled"`
 	// Config — сохранённая конфигурация (секреты не маскируются на этом уровне).
@@ -74,9 +76,13 @@ func (r *Registry) EnsureCatalog(ctx context.Context) error {
 
 		// Реестр — источник истины по метаданным реализации, поэтому имя,
 		// версия и описание обновляются при каждом старте.
+		//
+		// is_public = true: плагины, встроенные в бинарник, показываются в
+		// каталоге всем кабинетам. Приватные (заказные) модули выставляются
+		// в false вручную и видны только тем, кто их уже подключил.
 		const query = `
-			INSERT INTO plugins (code, name, version, description, is_available)
-			VALUES ($1, $2, $3, $4, true)
+			INSERT INTO plugins (code, name, version, description, is_available, is_public)
+			VALUES ($1, $2, $3, $4, true, true)
 			ON CONFLICT (code) DO UPDATE SET
 				name         = EXCLUDED.name,
 				version      = EXCLUDED.version,
@@ -120,6 +126,7 @@ func (r *Registry) ListPlugins(ctx context.Context, workspaceID string) ([]Plugi
 			p.name,
 			p.version,
 			coalesce(p.description, ''),
+			p.is_public,
 			wp.is_enabled,
 			wp.expires_at,
 			wp.activated_at,
@@ -149,6 +156,7 @@ func (r *Registry) ListPlugins(ctx context.Context, workspaceID string) ([]Plugi
 
 		if err := rows.Scan(
 			&status.Code, &status.Name, &status.Version, &status.Description,
+			&status.IsPublic,
 			&enabled, &expiresAt, &activatedAt, &config,
 		); err != nil {
 			return nil, fmt.Errorf("core: scan plugin status: %w", err)
@@ -342,4 +350,62 @@ func nullableString(value string) *string {
 	}
 
 	return &value
+}
+
+// DisablePlugin выключает плагин для рабочего пространства, сохраняя
+// конфигурацию: повторное включение вернёт прежние настройки.
+//
+// Отключение идемпотентно. Если активации нет вовсе — возвращается ошибка
+// ErrPluginNotAvailable, чтобы клиент не считал операцию успешной.
+func (r *Registry) DisablePlugin(ctx context.Context, workspaceID, pluginCode string) (*PluginStatus, error) {
+	if r.db == nil {
+		return nil, fmt.Errorf("core: disable plugin: database is not configured")
+	}
+
+	workspaceID = strings.TrimSpace(workspaceID)
+	if _, err := uuid.Parse(workspaceID); err != nil {
+		return nil, fmt.Errorf("core: disable plugin: invalid workspace_id %q: %w", workspaceID, err)
+	}
+
+	code := strings.TrimSpace(pluginCode)
+	if !pluginCodePattern.MatchString(code) {
+		return nil, fmt.Errorf("core: disable plugin: invalid plugin code %q", code)
+	}
+
+	const query = `
+		UPDATE workspace_plugins AS wp
+		SET is_enabled = false,
+		    updated_at = now()
+		FROM plugins AS p
+		WHERE wp.plugin_id = p.id
+		  AND wp.workspace_id = $1
+		  AND p.code = $2
+		RETURNING wp.plugin_id`
+
+	var pluginID string
+	err := r.db.QueryRow(ctx, query, workspaceID, code).Scan(&pluginID)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return nil, fmt.Errorf("%w: %s is not activated in this workspace", ErrPluginNotAvailable, code)
+	}
+	if err != nil {
+		return nil, fmt.Errorf("core: disable plugin %q: %w", code, err)
+	}
+
+	r.logger.InfoContext(ctx, "plugin disabled for workspace",
+		slog.String("plugin_code", code),
+		slog.String("workspace_id", workspaceID),
+	)
+
+	statuses, err := r.ListPlugins(ctx, workspaceID)
+	if err != nil {
+		return nil, err
+	}
+
+	for index := range statuses {
+		if statuses[index].Code == code {
+			return &statuses[index], nil
+		}
+	}
+
+	return nil, fmt.Errorf("%w: %s", ErrPluginNotAvailable, code)
 }
